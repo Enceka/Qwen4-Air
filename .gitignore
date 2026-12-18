@@ -1,0 +1,7 @@
+.DS_Store
+build/
+*.app/
+*.dmg
+*.log
+.swiftpm/
+DerivedData/
