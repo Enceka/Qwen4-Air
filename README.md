@@ -15,6 +15,7 @@ Lightweight native macOS SwiftUI launcher specialized for running **Qwen4-35B-A3
 - **自适应硬件推荐**：自动检测本机统一内存容量（16 GB / 24 GB / 32 GB+），一键匹配最佳显存上限、KV 精度（`NVFP4` / `INT8` / `BF16`）和 PLE 缓存。
 - **单一干净模型入口**：默认仅暴露 `local/qwen4-35b-a3b`（告别客户端出现重复模型名），也可按需填写自定义 API 别名。
 - **通用本地模型支持**：支持单文件 / 分片 **GGUF**（如 `UD-Q2_K_XL` / `IQ4_XS` / `Q4_K_M`）与 **MLX** 目录，支持自定义 `mmproj` 与 `DFlash2` 草稿目录。
+- **局域网与外网安全开放**：内置三档网络模式（`仅本机 127.0.0.1` / `局域网 0.0.0.0` / `外网域名`），自动识别本机局域网 IP 与 `.local` 主机名，支持一键生成 `SPLASH_API_KEY` 访问密钥、配置反向代理/穿透域名白名单（`--allowed-host`）与跨域 CORS（`--allowed-origin '*'`），并在启动前自动检测端口冲突、支持一键切换空闲端口。
 - **实时遥测状态栏**：直接读取 Splash `/status`，实时显示上下文容量、图文状态、常驻 MoE 专家槽位数与系统温控状态。
 
 ---
@@ -92,6 +93,16 @@ curl http://127.0.0.1:18080/v1/chat/completions \
     "messages": [{"role": "user", "content": "你好，请用一句话介绍自己。"}]
   }'
 ```
+
+### 局域网 / 外网访问
+
+在主界面 **「网络开放」** 中按需切换：
+- **仅本机**：绑定 `127.0.0.1`，仅限本机访问（默认）。
+- **局域网**：绑定 `0.0.0.0`，自动放行本机局域网 IP 与 `.local` 主机名，头部自动显示可复制的局域网 API 地址，可选设置 API Key 与 CORS。
+- **外网 / 域名**：绑定 `0.0.0.0`，自动生成 `sk-q4air-...` 访问密钥（通过 `SPLASH_API_KEY` 环境变量传递，不出现在进程命令行中），并支持填写反向代理 / Cloudflare Tunnel / frp / DDNS 的域名白名单（`--allowed-host`）。
+
+> [!TIP]
+> 公网开放建议前置 HTTPS 反向代理或隧道（如 Cloudflare Tunnel、Tailscale Funnel、Nginx + TLS 或 frp），并在外部客户端请求头中携带 `Authorization: Bearer <API Key>`。
 
 ---
 

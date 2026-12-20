@@ -78,6 +78,144 @@ enum EngineBadgeKind {
     case missing
 }
 
+enum NetworkAccessMode: String, CaseIterable, Identifiable {
+    case local
+    case lan
+    case publicNet
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .local: return "仅本机"
+        case .lan: return "局域网"
+        case .publicNet: return "外网 / 域名"
+        }
+    }
+    var bindHost: String {
+        self == .local ? "127.0.0.1" : "0.0.0.0"
+    }
+}
+
+private enum NetUtils {
+    static func detectLocalIPv4() -> String? {
+        var ifaddr: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
+        defer { freeifaddrs(ifaddr) }
+
+        var preferred: String?
+        var enFallback: String?
+        var anyFallback: String?
+
+        var ptr: UnsafeMutablePointer<ifaddrs>? = first
+        while let current = ptr {
+            let ifa = current.pointee
+            let flags = Int32(ifa.ifa_flags)
+            let isUp = (flags & IFF_UP) != 0 && (flags & IFF_RUNNING) != 0
+            let isLoopback = (flags & IFF_LOOPBACK) != 0
+            if isUp, !isLoopback, let addr = ifa.ifa_addr, addr.pointee.sa_family == UInt8(AF_INET) {
+                var hostBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                if inet_ntop(AF_INET, &sin.sin_addr, &hostBuf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: hostBuf)
+                    if !ip.hasPrefix("169.254.") {
+                        let name = String(cString: ifa.ifa_name)
+                        if (name == "en0" || name == "en1") && preferred == nil {
+                            preferred = ip
+                        } else if name.hasPrefix("en") && enFallback == nil {
+                            enFallback = ip
+                        } else if anyFallback == nil {
+                            anyFallback = ip
+                        }
+                    }
+                }
+            }
+            ptr = ifa.ifa_next
+        }
+        return preferred ?? enFallback ?? anyFallback
+    }
+
+    static func canBind(host: String, port: Int) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return true }
+        defer { Darwin.close(fd) }
+
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        if host == "0.0.0.0" {
+            addr.sin_addr = in_addr(s_addr: INADDR_ANY)
+        } else {
+            inet_pton(AF_INET, host, &addr.sin_addr)
+        }
+
+        let result = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        return result == 0
+    }
+
+    static func isPortAvailable(_ port: Int, includeAny: Bool) -> Bool {
+        guard canBind(host: "127.0.0.1", port: port) else { return false }
+        if includeAny {
+            return canBind(host: "0.0.0.0", port: port)
+        }
+        return true
+    }
+
+    static func findFreePort(startingFrom start: Int, includeAny: Bool) -> Int? {
+        let base = max(1024, min(65000, start))
+        for candidate in base...(base + 80) {
+            if isPortAvailable(candidate, includeAny: includeAny) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    static func generateAPIKey() -> String {
+        var rng = SystemRandomNumberGenerator()
+        let hexChars = Array("0123456789abcdef")
+        var body = ""
+        body.reserveCapacity(24)
+        for _ in 0..<24 {
+            let idx = Int(rng.next() % 16)
+            body.append(hexChars[idx])
+        }
+        return "sk-q4air-\(body)"
+    }
+
+    static func parseAllowedHosts(_ raw: String) -> [String] {
+        let separators = CharacterSet(charactersIn: ",; \t\n\r")
+        var result: [String] = []
+        var seen: Set<String> = []
+        for token in raw.components(separatedBy: separators) {
+            var host = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if host.isEmpty { continue }
+            if let range = host.range(of: "://") {
+                host = String(host[range.upperBound...])
+            }
+            if let slash = host.firstIndex(of: "/") {
+                host = String(host[..<slash])
+            }
+            if let colon = host.firstIndex(of: ":"), !host.hasPrefix("[") {
+                host = String(host[..<colon])
+            }
+            host = host.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if !host.isEmpty && !seen.contains(host) {
+                seen.insert(host)
+                result.append(host)
+            }
+        }
+        return result
+    }
+}
+
 @MainActor
 final class Qwen4AirSession: ObservableObject {
     let hardware = HardwareProfile.detect()
@@ -92,6 +230,25 @@ final class Qwen4AirSession: ObservableObject {
     @Published var diskCache: Bool = false { didSet { persistIfReady() } }
     @Published var openOnStart: Bool = true { didSet { persistIfReady() } }
 
+    // Network & security configuration
+    @Published var accessMode: NetworkAccessMode = .local {
+        didSet {
+            if readyToPersist {
+                lanIPAddress = NetUtils.detectLocalIPv4()
+                if accessMode == .publicNet && apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    apiKey = NetUtils.generateAPIKey()
+                }
+                if accessMode == .publicNet && !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    allowCORS = true
+                }
+                persistIfReady()
+            }
+        }
+    }
+    @Published var apiKey: String = "" { didSet { persistIfReady() } }
+    @Published var allowedHostsText: String = "" { didSet { persistIfReady() } }
+    @Published var allowCORS: Bool = false { didSet { persistIfReady() } }
+
     // Paths & server configuration
     @Published var modelPath: String = "" { didSet { persistIfReady() } }
     @Published var draftPath: String = "" { didSet { persistIfReady() } }
@@ -105,10 +262,14 @@ final class Qwen4AirSession: ObservableObject {
     @Published private(set) var launching = false
     @Published private(set) var stopping = false
     @Published private(set) var errorMessage: String?
+    @Published private(set) var portConflictDetected = false
     @Published private(set) var liveInfo: LiveServiceInfo?
+    @Published private(set) var lanIPAddress: String?
     @Published var copiedAPI = false
+    @Published var copiedKey = false
 
     private var readyToPersist = false
+    private var activeApiKey: String = ""
 
     private let appSupportDir: URL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/Qwen4-Air")
@@ -133,6 +294,32 @@ final class Qwen4AirSession: ObservableObject {
 
     var baseURL: URL { URL(string: "http://127.0.0.1:\(validPort)/")! }
     var apiBaseString: String { "http://127.0.0.1:\(validPort)/v1" }
+    var lanAPIBaseString: String? {
+        guard let ip = lanIPAddress else { return nil }
+        return "http://\(ip):\(validPort)/v1"
+    }
+    var displayAPIBaseString: String {
+        if accessMode != .local, let lan = lanAPIBaseString {
+            return lan
+        }
+        return apiBaseString
+    }
+    var trimmedApiKey: String {
+        apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    var effectiveAllowedHosts: [String] {
+        var hosts: [String] = []
+        let localName = ProcessInfo.processInfo.hostName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if accessMode != .local, !localName.isEmpty, localName != "localhost" {
+            hosts.append(localName)
+        }
+        if accessMode == .publicNet {
+            for h in NetUtils.parseAllowedHosts(allowedHostsText) where !hosts.contains(h) {
+                hosts.append(h)
+            }
+        }
+        return hosts
+    }
 
     var splashPython: URL { splashLibexec.appendingPathComponent("python/bin/python3") }
     var optimizedEngineURL: URL { appSupportDir.appendingPathComponent("engine/splash") }
@@ -238,6 +425,14 @@ final class Qwen4AirSession: ObservableObject {
         }
         self.diskCache = defaults.object(forKey: "q4air.diskCache") as? Bool ?? false
         self.openOnStart = defaults.object(forKey: "q4air.openOnStart") as? Bool ?? true
+        if let savedMode = defaults.string(forKey: "q4air.accessMode"),
+           let parsedMode = NetworkAccessMode(rawValue: savedMode) {
+            self.accessMode = parsedMode
+        }
+        self.apiKey = defaults.string(forKey: "q4air.apiKey") ?? ""
+        self.allowedHostsText = defaults.string(forKey: "q4air.allowedHosts") ?? ""
+        self.allowCORS = defaults.object(forKey: "q4air.allowCORS") as? Bool ?? false
+        self.lanIPAddress = NetUtils.detectLocalIPv4()
         self.portText = defaults.string(forKey: "q4air.port") ?? "18080"
         self.customAlias = defaults.string(forKey: "q4air.customAlias") ?? ""
         self.customEnginePath = defaults.string(forKey: "q4air.customEnginePath") ?? ""
@@ -350,6 +545,10 @@ final class Qwen4AirSession: ObservableObject {
         defaults.set(pleMemory, forKey: "q4air.pleMemory")
         defaults.set(diskCache, forKey: "q4air.diskCache")
         defaults.set(openOnStart, forKey: "q4air.openOnStart")
+        defaults.set(accessMode.rawValue, forKey: "q4air.accessMode")
+        defaults.set(apiKey, forKey: "q4air.apiKey")
+        defaults.set(allowedHostsText, forKey: "q4air.allowedHosts")
+        defaults.set(allowCORS, forKey: "q4air.allowCORS")
         defaults.set(portText, forKey: "q4air.port")
         defaults.set(customAlias, forKey: "q4air.customAlias")
         defaults.set(modelPath, forKey: "q4air.modelPath")
@@ -427,6 +626,10 @@ final class Qwen4AirSession: ObservableObject {
     private func pollStatus() async {
         var req = URLRequest(url: baseURL.appendingPathComponent("status"))
         req.timeoutInterval = 1.0
+        let authKey = ownsService ? activeApiKey : (accessMode != .local ? trimmedApiKey : "")
+        if !authKey.isEmpty {
+            req.setValue("Bearer \(authKey)", forHTTPHeaderField: "Authorization")
+        }
         var next: LiveServiceInfo?
         if let (data, response) = try? await http.data(for: req),
            (response as? HTTPURLResponse)?.statusCode == 200,
@@ -456,13 +659,51 @@ final class Qwen4AirSession: ObservableObject {
     func start() {
         guard canStart else { return }
         errorMessage = nil
+        portConflictDetected = false
+        lanIPAddress = NetUtils.detectLocalIPv4()
         do {
+            if !NetUtils.isPortAvailable(validPort, includeAny: accessMode != .local) {
+                portConflictDetected = true
+                let suggestion = NetUtils.findFreePort(startingFrom: validPort + 1, includeAny: accessMode != .local)
+                if let suggestion {
+                    throw problem("端口 \(validPort) 已被其他程序占用，可点击「换空闲端口」切换到 \(suggestion)。")
+                } else {
+                    throw problem("端口 \(validPort) 已被其他程序占用，请在高级设置中更换端口。")
+                }
+            }
             try FileManager.default.createDirectory(at: appSupportDir, withIntermediateDirectories: true)
             try acquireLock()
             try launchSplash()
         } catch {
             releaseResources()
             errorMessage = error.localizedDescription
+        }
+    }
+
+    func switchToFreePort() {
+        guard canConfigure else { return }
+        if let nextPort = NetUtils.findFreePort(startingFrom: validPort + 1, includeAny: accessMode != .local) {
+            portText = String(nextPort)
+            portConflictDetected = false
+            errorMessage = nil
+            savePreferences()
+        }
+    }
+
+    func regenerateAPIKey() {
+        apiKey = NetUtils.generateAPIKey()
+        savePreferences()
+    }
+
+    func copyAPIKey() {
+        let key = trimmedApiKey
+        guard !key.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(key, forType: .string)
+        copiedKey = true
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.5))
+            self?.copiedKey = false
         }
     }
 
@@ -493,6 +734,14 @@ final class Qwen4AirSession: ObservableObject {
             throw problem("已开启图片识别，但未选择 mmproj 视觉权重文件。请指定 mmproj 或关闭图片识别。")
         }
 
+        let keyToUse = accessMode == .local ? "" : trimmedApiKey
+        if !keyToUse.isEmpty {
+            let validASCII = keyToUse.unicodeScalars.allSatisfy { $0.value > 32 && $0.value < 127 }
+            if !validASCII {
+                throw problem("API Key 只能包含可见 ASCII 字符（不能含空格或中文）。")
+            }
+        }
+
         try Data().write(to: logURL, options: .atomic)
         let handle = try FileHandle(forWritingTo: logURL)
         self.logHandle = handle
@@ -518,7 +767,7 @@ final class Qwen4AirSession: ObservableObject {
             vision ? "1" : "0",
             "--model", defaultModelID,
             "--binary", enginePath,
-            "--host", "127.0.0.1",
+            "--host", accessMode.bindHost,
             "--port", String(validPort),
             "--max-context", String(context),
             "--max-concurrent-requests", "1",
@@ -527,6 +776,15 @@ final class Qwen4AirSession: ObservableObject {
             "--default-reasoning-effort", effort,
             "--request-timeout", "2400s",
         ]
+
+        if accessMode != .local {
+            for host in effectiveAllowedHosts {
+                args.append(contentsOf: ["--allowed-host", host])
+            }
+            if allowCORS {
+                args.append(contentsOf: ["--allowed-origin", "*"])
+            }
+        }
 
         if maxMemory != "auto" {
             args.append(contentsOf: ["--max-memory", maxMemory])
@@ -552,6 +810,12 @@ final class Qwen4AirSession: ObservableObject {
         env["PYTHONPATH"] = splashLibexec.path
         env["PYTHONUNBUFFERED"] = "1"
         env["TRANSFORMERS_VERBOSITY"] = "error"
+        if !keyToUse.isEmpty {
+            env["SPLASH_API_KEY"] = keyToUse
+        } else {
+            env.removeValue(forKey: "SPLASH_API_KEY")
+        }
+        activeApiKey = keyToUse
         process.environment = env
         process.standardOutput = handle
         process.standardError = handle
@@ -588,6 +852,7 @@ final class Qwen4AirSession: ObservableObject {
         launching = false
         stopping = false
         openPending = false
+        activeApiKey = ""
         releaseResources()
         didStop?()
     }
@@ -609,7 +874,7 @@ final class Qwen4AirSession: ObservableObject {
 
     func copyAPIEndpoint() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(apiBaseString, forType: .string)
+        NSPasteboard.general.setString(displayAPIBaseString, forType: .string)
         copiedAPI = true
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
@@ -667,7 +932,7 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Text("·").foregroundStyle(.tertiary)
-                Text(session.apiBaseString)
+                Text(session.displayAPIBaseString)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -758,6 +1023,10 @@ struct ContentView: View {
                 Toggle("启动就绪后自动打开内置聊天页面", isOn: $session.openOnStart)
             }
 
+            Divider()
+
+            networkAccessSection
+
             Text(configSummary)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -766,6 +1035,78 @@ struct ContentView: View {
         .padding(16)
         .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 14))
         .disabled(!session.canConfigure)
+    }
+
+    private var networkAccessSection: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("网络开放").font(.subheadline.weight(.semibold))
+                Spacer()
+                Picker("网络开放", selection: $session.accessMode) {
+                    ForEach(NetworkAccessMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 270)
+            }
+
+            if session.accessMode != .local {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("API Key")
+                            .font(.caption.weight(.semibold))
+                            .frame(width: 66, alignment: .leading)
+                        TextField(
+                            session.accessMode == .publicNet ? "强烈建议设置访问密钥" : "可选（局域网访问密钥）",
+                            text: $session.apiKey
+                        )
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption.monospaced())
+                        Button("生成") { session.regenerateAPIKey() }
+                            .controlSize(.small)
+                        Button(session.copiedKey ? "已复制" : "复制") { session.copyAPIKey() }
+                            .controlSize(.small)
+                            .disabled(session.trimmedApiKey.isEmpty)
+                    }
+
+                    if session.accessMode == .publicNet {
+                        HStack(spacing: 8) {
+                            Text("允许域名")
+                                .font(.caption.weight(.semibold))
+                                .frame(width: 66, alignment: .leading)
+                            TextField("如 ai.example.com（多个用逗号分隔，反向代理/穿透必填）", text: $session.allowedHostsText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption.monospaced())
+                        }
+                    }
+
+                    Toggle("允许浏览器跨域请求（CORS *）", isOn: $session.allowCORS)
+                        .font(.caption)
+                        .help("为第三方 Web 客户端（如 Open WebUI、浏览器插件等）开启 --allowed-origin '*'。")
+
+                    if session.accessMode == .publicNet && session.trimmedApiKey.isEmpty {
+                        Text("安全提示：当前未设置 API Key，对外网暴露前强烈建议点击「生成」设置访问密钥。")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    } else if session.accessMode == .publicNet {
+                        let portStr = String(session.validPort)
+                        Text("监听 0.0.0.0:\(portStr)，密钥通过环境变量 SPLASH_API_KEY 传递。公网部署建议前置 HTTPS（Cloudflare Tunnel / Tailscale / Nginx / frp）。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        let portStr = String(session.validPort)
+                        let lanHint = session.lanAPIBaseString ?? "http://<本机局域网IP>:\(portStr)/v1"
+                        Text("监听 0.0.0.0:\(portStr)，同网段设备可通过 \(lanHint) 或 http://\(ProcessInfo.processInfo.hostName):\(portStr)/v1 访问。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .background(.background.opacity(0.55), in: RoundedRectangle(cornerRadius: 9))
+            }
+        }
     }
 
     private var configSummary: String {
@@ -782,6 +1123,14 @@ struct ContentView: View {
         parts.append("显存 \(session.maxMemory == "auto" ? "自动" : session.maxMemory)")
         parts.append("KV \(session.kvFormat.uppercased())")
         parts.append(session.diskCache ? "内存+SSD 前缀缓存" : "内存前缀缓存")
+        switch session.accessMode {
+        case .local:
+            parts.append("仅本机 127.0.0.1")
+        case .lan:
+            parts.append(session.trimmedApiKey.isEmpty ? "局域网 0.0.0.0" : "局域网+密钥")
+        case .publicNet:
+            parts.append(session.trimmedApiKey.isEmpty ? "外网 0.0.0.0（无密钥）" : "外网+密钥保护")
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -837,12 +1186,16 @@ struct ContentView: View {
 
                 Divider()
 
-                HStack(spacing: 14) {
+                HStack(spacing: 10) {
                     HStack(spacing: 6) {
                         Text("端口").font(.caption).foregroundStyle(.secondary)
                         TextField("18080", text: $session.portText)
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 78)
+                            .frame(width: 72)
+                        Button("空闲端口") {
+                            session.switchToFreePort()
+                        }
+                        .controlSize(.small)
                     }
                     HStack(spacing: 6) {
                         Text("API 别名").font(.caption).foregroundStyle(.secondary)
@@ -920,10 +1273,18 @@ struct ContentView: View {
             }
 
             if let error = session.errorMessage {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
+                HStack(spacing: 8) {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                    if session.portConflictDetected {
+                        Button("换空闲端口") {
+                            session.switchToFreePort()
+                        }
+                        .controlSize(.small)
+                    }
+                }
             } else if !session.splashRuntimeReady {
                 Text("未检测到 Homebrew Splash 运行时。请先运行 brew install incoai/tap/splash，再运行 scripts/build-optimized-splash.sh 获取 16GB 优化版。")
                     .font(.caption)
