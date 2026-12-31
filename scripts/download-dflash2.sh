@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Downloads the DFlash2 draft model required by Splash for Qwen4-35B-A3B (~754 MiB).
 
-DEST_DIR="${1:-$HOME/Library/Application Support/Qwen4-Air/models/Qwen4-35B-A3B-DFlash2}"
+DEST_DIR="${1:-$HOME/Models/Qwen4-35B-A3B/Qwen4-35B-A3B-DFlash2}"
 BASE_URL="${HF_ENDPOINT:-https://huggingface.co}/incoai/Qwen4-35B-A3B-DFlash2/resolve/main"
 
 mkdir -p "$DEST_DIR"

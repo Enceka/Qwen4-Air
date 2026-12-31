@@ -22,16 +22,18 @@ Lightweight native macOS SwiftUI launcher specialized for running **Qwen4-35B-A3
 
 ## 实测性能 / Verified Benchmarks
 
-测试环境：**MacBook Air (Apple M5, 16 GB Unified Memory)**，`Qwen4-35B-A3B UD-Q2_K_XL` + `mmproj-BF16.gguf` + `DFlash2`，参数 `--max-memory 7680M --kv-format nvfp4 --ple-memory 64M`，**开启图片识别**，长文检索 + 图像识别全部正确（输出 256 tokens）：
+测试环境：**MacBook Air (Apple M5, 16 GB Unified Memory)**，`Qwen4-35B-A3B`（`UD-Q2_K_XL` / `UD-Q4_K_M`）+ `mmproj-BF16.gguf` + `DFlash2`，参数 `--kv-format nvfp4 --ple-memory 64M`，**开启图片识别**，长文检索 + 图像识别全部正确（输出 256 tokens）：
 
-| 上下文窗口 | 引擎版本 | Prefill 速度 | Decode 生成速度 | 总耗时 | 内存换页 (Swap) | Decode 常驻专家 |
-| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **64K** (`65,195` tok) | Stock Splash 1.8.2 | 646.0 tok/s | 15.2 tok/s | 117.9 s | 4.0 GiB | 635 / 10,240 |
-| **64K** (`65,195` tok) | **Qwen4 Air (`metal-16gb-opt`)** | **720.8 tok/s** | **28.7 tok/s (+88.8%)** | **99.4 s** | **2.1 GiB** | **2,851 / 10,240** |
-| **128K** (`130,720` tok) | Stock Splash 1.8.2 | 667.5 tok/s | 13.4 tok/s | 215.1 s | 4.4 GiB | 440 / 10,240 |
-| **128K** (`130,720` tok) | **Qwen4 Air (`metal-16gb-opt`)** | **633.4 tok/s** | **26.1 tok/s (+94.8%)** | **216.3 s** | **3.25 GiB** | **2,535 / 10,240** |
-| **200K** (`204,432` tok) | **Qwen4 Air (`metal-16gb-opt`)** | **776.3 tok/s** | **27.1 tok/s** | **273.0 s** | **2.3 GiB** | **2,168 / 10,240** |
-| **256K** (`261,802` tok) | **Qwen4 Air (`metal-16gb-opt`)** | **706.4 tok/s** | **22.4 tok/s** | **382.3 s** | **3.6 GiB** | **1,891 / 10,240** |
+| 模型与上下文窗口 | 引擎与显存上限 | Prefill 速度 | Decode 生成速度 | 总耗时 | 常驻专家 |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `UD-Q2_K_XL` · **64K** (`65,195` tok) | Stock Splash 1.8.2 (`7.5 GB`) | 646.0 tok/s | 15.2 tok/s | 117.9 s | 635 / 10,240 |
+| `UD-Q2_K_XL` · **64K** (`65,195` tok) | **Qwen4 Air 1.8.2 opt (`7.5 GB`)** | **720.8 tok/s** | **28.7 tok/s (+88.8%)** | **99.4 s** | **2,851 / 10,240** |
+| `UD-Q2_K_XL` · **128K** (`130,720` tok) | **Qwen4 Air 1.8.2 opt (`7.5 GB`)** | **633.4 tok/s** | **26.1 tok/s (+94.8%)** | **216.3 s** | **2,535 / 10,240** |
+| `UD-Q2_K_XL` · **200K** (`204,432` tok) | **Qwen4 Air 1.8.2 opt (`7.5 GB`)** | **776.3 tok/s** | **27.1 tok/s** | **273.0 s** | **2,168 / 10,240** |
+| `UD-Q2_K_XL` · **256K** (`261,802` tok) | **Qwen4 Air 1.8.2 opt (`7.5 GB`)** | **706.4 tok/s** | **22.4 tok/s** | **382.3 s** | **1,891 / 10,240** |
+| `UD-Q4_K_M` · **64K** (`65,009` tok) | **Qwen4 Air 1.9.2 opt (`7.5 GB`)** | **1,278.5 tok/s** | **16.3 tok/s** | **66.8 s** | **1,236 / 10,240** |
+| `UD-Q4_K_M` · **64K** (`65,009` tok) | **Qwen4 Air 1.9.2 opt (`8.5 GB`)** | **1,258.9 tok/s** | **19.6 tok/s** | **65.1 s** | **1,782 / 10,240** |
+| `UD-Q4_K_M` · **200K** (`204,136` tok) | **Qwen4 Air 1.9.2 opt (`8.5 GB`)** | **1,102.7 tok/s** | **15.0 tok/s** | **202.6 s** | **1,316 / 10,240** |
 
 ---
 
@@ -66,7 +68,7 @@ cd Qwen4-Air
 ```bash
 ./scripts/download-dflash2.sh
 ```
-模型将下载到 `~/Library/Application Support/Qwen4-Air/models/Qwen4-35B-A3B-DFlash2`，启动器会自动发现。
+模型将下载到 `~/Models/Qwen4-35B-A3B/Qwen4-35B-A3B-DFlash2`，启动器会自动扫描 `~/Models` 目录发现模型、DFlash2 与 `mmproj`。
 
 ### 4. 编译并打开 `Qwen4 Air.app`
 ```bash

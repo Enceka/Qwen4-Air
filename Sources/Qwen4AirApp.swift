@@ -459,19 +459,43 @@ final class Qwen4AirSession: ObservableObject {
     }
 
     private static func searchRoots() -> [URL] {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        return [
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let baseDirs = [
+            home.appendingPathComponent("Models/Qwen4-35B-A3B"),
+            home.appendingPathComponent("Models"),
             home.appendingPathComponent("Library/Application Support/Qwen4-Air/models"),
             home.appendingPathComponent("Library/Application Support/Qwen4-Air/vision"),
-            home.appendingPathComponent("Library/Application Support/Strata SC117 Launcher/models"),
-            home.appendingPathComponent("Library/Application Support/Strata SC117 Launcher/vision"),
-            home.appendingPathComponent("Models"),
             home.appendingPathComponent("Downloads"),
         ]
+        var expanded: [URL] = []
+        var seen: Set<String> = []
+        let appendUnique: (URL) -> Void = { url in
+            let path = url.standardizedFileURL.path
+            if !seen.contains(path) {
+                seen.insert(path)
+                expanded.append(url)
+            }
+        }
+        for dir in baseDirs {
+            appendUnique(dir)
+            if dir.path.contains("/Models"),
+               let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.isDirectoryKey]) {
+                for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: child.path, isDirectory: &isDir), isDir.boolValue,
+                       !child.lastPathComponent.hasPrefix(".") {
+                        appendUnique(child)
+                    }
+                }
+            }
+        }
+        return expanded
     }
 
     private static func discoverModelPath() -> String {
         let fm = FileManager.default
+        var shard1Candidates: [String] = []
         var fallback = ""
         for dir in searchRoots() {
             guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
@@ -479,14 +503,16 @@ final class Qwen4AirSession: ObservableObject {
                 let name = url.lastPathComponent.lowercased()
                 guard name.hasSuffix(".gguf"), !name.contains("mmproj"), name.contains("qwen4") else { continue }
                 if name.contains("00001-of-") {
-                    return url.path
-                }
-                if fallback.isEmpty {
+                    shard1Candidates.append(url.path)
+                } else if fallback.isEmpty {
                     fallback = url.path
                 }
             }
         }
-        return fallback
+        if let preferredQ4 = shard1Candidates.first(where: { $0.lowercased().contains("q4") }) {
+            return preferredQ4
+        }
+        return shard1Candidates.first ?? fallback
     }
 
     private static func discoverDraftPath() -> String {

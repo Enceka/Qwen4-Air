@@ -37,6 +37,7 @@ NCPU="$(sysctl -n hw.ncpu)"
   xcrun -sdk macosx clang++ -std=c++20 -O3 -mmacosx-version-min=26.4 \
     build/engine/main.o build/engine/libsplash.a \
     -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
+    -framework AVFoundation -framework CoreMedia -framework CoreVideo \
     -o build/splash
 )
 
